@@ -1,219 +1,414 @@
 #!/usr/bin/env python3
-"""Draw the 3 December 2026 world-news front page (1024x1024 PNG).
+"""Render the 3 December 2026 newspaper front page for news-image-20261203.
 
-One image, six stories, all drawn from press reports in the
-3 December 2026 news cycle. Flat vector-style art drawn with PIL
-only, so the file stays small and the text stays crisp at any size.
+The picture is a single 1024 by 1024 sheet: a masthead with the date, a
+three-by-two grid of story cards, an "also in the news" strip and a small
+colophon line at the bottom.  Every card carries one region label, one
+hand-drawn pictogram, a headline and a short summary.
+
+Run it from the work directory and it writes ``entry.png`` next to itself.
+Only Pillow is needed; everything else is the standard library.
 """
+
+from __future__ import annotations
+
+import hashlib
+import math
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-W, H = 1024, 1024
-PAPER = (248, 245, 236)
-INK = (20, 20, 20)
-MUTED = (96, 90, 78)
-CARD = (255, 255, 255)
-BORDER = (206, 199, 182)
-RED = (179, 39, 30)
+# ---------------------------------------------------------------------------
+# Sheet geometry
+# ---------------------------------------------------------------------------
 
-DEJAVU = "/usr/share/fonts/truetype/dejavu"
+SHEET_WIDTH = 1024
+SHEET_HEIGHT = 1024
+
+# Cream paper, near-black ink, warm grey for secondary text.
+PAPER_SHADE = (248, 244, 234)
+INK_SHADE = (25, 25, 25)
+FADED_SHADE = (107, 101, 88)
+CARD_LINE_SHADE = (196, 186, 164)
+RULE_RED = (166, 30, 30)
+
+# The grid leaves a 34 px frame around the page and 16 px gutters.
+FRAME = 34
+GUTTER = 16
+CARD_WIDTH = (SHEET_WIDTH - 2 * FRAME - 2 * GUTTER) // 3
+CARD_HEIGHT = 304
+GRID_TOP = 214
+ROW_STEP = CARD_HEIGHT + GUTTER
+
+# Inside a card: padding, pictogram tile size, headline/body type sizes.
+CARD_PAD = 18
+TILE_EDGE = 60
+HEADLINE_PT = 27
+BODY_PT = 19
+HEADLINE_LEADING = 33
+BODY_LEADING = 25
+
+FONT_DIR = Path("/usr/share/fonts/truetype/dejavu")
 
 
-def font(bold, size):
-    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
-    return ImageFont.truetype(f"{DEJAVU}/{name}", size)
+# ---------------------------------------------------------------------------
+# The six stories of the day
+# ---------------------------------------------------------------------------
+
+# Each entry: region tag, tile colour, pictogram key, headline, summary.
+# Headlines and summaries are kept to three wrapped lines at the sizes above.
+DAY_STORIES = [
+    {
+        "region": "ASIA",
+        "tile": (31, 56, 100),
+        "glyph": "train",
+        "headline": "Kim heads home after historic Beijing visit",
+        "summary": "Kim ends the first North Korean state visit to China in 44 years.",
+    },
+    {
+        "region": "MIDDLE EAST",
+        "tile": (15, 118, 110),
+        "glyph": "chat",
+        "headline": "Lebanon and Israel hold first civilian talks",
+        "summary": "Civilian officials meet in Naqoura \u2014 first direct contact in decades.",
+    },
+    {
+        "region": "EUROPE",
+        "tile": (161, 98, 7),
+        "glyph": "medal",
+        "headline": "Norway ousts Nobel Peace Prize chief",
+        "summary": "Labour denies the chair a second term \u2014 a first in the prize\u2019s 125 years.",
+    },
+    {
+        "region": "AMERICAS",
+        "tile": (185, 28, 28),
+        "glyph": "cross",
+        "headline": "Haiti\u2019s main hospital reopens after two years",
+        "summary": "First patients in two years arrive as security forces push gangs back.",
+    },
+    {
+        "region": "N. AMERICA",
+        "tile": (29, 78, 216),
+        "glyph": "rain",
+        "headline": "Storm floods Southern California",
+        "summary": "El Ni\u00f1o storm dumps 10 inches of rain; two dead, dozens rescued.",
+    },
+    {
+        "region": "CLIMATE",
+        "tile": (194, 65, 12),
+        "glyph": "thermo",
+        "headline": "November: first month ever past 2\u00b0C warming",
+        "summary": "November averaged 2.05\u00b0C above pre-industrial levels, says Copernicus.",
+    },
+]
+
+ALSO_ITEMS = (
+    "EU boards shadow-fleet tanker off Oman",
+    "Oxford names \u2018slopaganda\u2019 Word of the Year",
+    "India\u2013New Zealand Test ends in a draw",
+)
+
+MASTHEAD_KICKER = "THE WORLD IN ONE PAGE"
+MASTHEAD_DATE = "3 DECEMBER 2026"
+MASTHEAD_SUBLINE = "Thursday  \u00b7  Six stories that defined the day"
+ALSO_HEADING = "ALSO IN THE NEWS"
+COLOPHON = "Compiled from wire and press reports in the 3 December 2026 news cycle."
 
 
-def wrap(draw, text, fnt, width):
-    """Greedy word wrap returning a list of lines that fit `width` px."""
-    lines, cur = [], ""
-    for word in text.split():
-        trial = f"{cur} {word}".strip()
-        if draw.textlength(trial, font=fnt) <= width:
-            cur = trial
+# ---------------------------------------------------------------------------
+# Type helpers
+# ---------------------------------------------------------------------------
+
+def pick_typeface(point_size: int, heavy: bool = False) -> ImageFont.FreeTypeFont:
+    """Load a DejaVu face; bold when ``heavy`` is true."""
+    name = "DejaVuSans-Bold.ttf" if heavy else "DejaVuSans.ttf"
+    return ImageFont.truetype(str(FONT_DIR / name), point_size)
+
+
+def fold_text(
+    sentence: str, face: ImageFont.FreeTypeFont, max_width: int
+) -> list[str]:
+    """Greedy word wrap: pack words onto lines that fit ``max_width``."""
+    lines: list[str] = []
+    current = ""
+    for word in sentence.split():
+        trial = word if not current else current + " " + word
+        if face.getlength(trial) <= max_width:
+            current = trial
         else:
-            if cur:
-                lines.append(cur)
-            cur = word
-    if cur:
-        lines.append(cur)
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
     return lines
 
 
-def draw_lines(draw, lines, x, y, fnt, fill, leading):
-    for line in lines:
-        draw.text((x, y), line, font=fnt, fill=fill)
-        y += leading
-    return y
+def centred_x(draw: ImageDraw.ImageDraw, text: str, face: ImageFont.FreeTypeFont) -> int:
+    """Left x so ``text`` in ``face`` is centred on the sheet."""
+    span = draw.textlength(text, font=face)
+    return int((SHEET_WIDTH - span) / 2)
 
 
-# --- pictograms: white shapes on a coloured 64x64 tile -------------------
-def icon_train(d, x, y, s):
-    # front of a train: body, windshield, headlights, rails
-    d.rounded_rectangle([x + 10, y + 8, x + s - 10, y + 44], radius=8,
-                        outline="white", width=4)
-    d.rectangle([x + 16, y + 14, x + s - 16, y + 28], fill="white")
-    d.ellipse([x + 16, y + 34, x + 24, y + 42], fill="white")
-    d.ellipse([x + s - 24, y + 34, x + s - 16, y + 42], fill="white")
-    d.line([(x + 14, y + 50), (x + 10, y + 58)], fill="white", width=4)
-    d.line([(x + s - 14, y + 50), (x + s - 10, y + 58)], fill="white", width=4)
-    d.line([(x + 8, y + 58), (x + s - 8, y + 58)], fill="white", width=3)
+# ---------------------------------------------------------------------------
+# Pictograms — every coordinate is relative to the tile origin (ox, oy)
+# ---------------------------------------------------------------------------
+
+def paint_train(canvas: ImageDraw.ImageDraw, ox: int, oy: int, tile: tuple) -> None:
+    """Front of a train: white body, dark windshield, two wheels, a rail."""
+    canvas.rounded_rectangle(
+        [ox + 9, oy + 8, ox + 51, oy + 44], radius=7, fill=(255, 255, 255)
+    )
+    # Windshield cut out of the body in the tile colour.
+    canvas.rectangle([ox + 15, oy + 14, ox + 45, oy + 28], fill=tile)
+    # Two headlights and two wheels, also in the tile colour.
+    for cx in (ox + 17, ox + 43):
+        canvas.ellipse([cx - 3, oy + 34, cx + 3, oy + 40], fill=tile)
+    for cx in (ox + 18, ox + 42):
+        canvas.ellipse([cx - 4, oy + 44, cx + 4, oy + 52], fill=(255, 255, 255))
+    canvas.line([ox + 4, oy + 54, ox + 56, oy + 54], fill=(255, 255, 255), width=2)
 
 
-def icon_talks(d, x, y, s):
-    # two overlapping speech bubbles: direct talks
-    d.rounded_rectangle([x + 6, y + 10, x + 38, y + 34], radius=8,
-                        outline="white", width=4)
-    d.polygon([(x + 14, y + 34), (x + 14, y + 44), (x + 22, y + 34)],
-              fill="white")
-    d.rounded_rectangle([x + 26, y + 26, x + 58, y + 50], radius=8,
-                        fill="white")
-    d.polygon([(x + 44, y + 50), (x + 44, y + 58), (x + 52, y + 50)],
-              fill="white")
-    d.line([(x + 12, y + 18), (x + 32, y + 18)], fill="white", width=3)
-    d.line([(x + 12, y + 25), (x + 32, y + 25)], fill="white", width=3)
+def paint_chat(canvas: ImageDraw.ImageDraw, ox: int, oy: int, tile: tuple) -> None:
+    """Two overlapping speech bubbles, the front one carrying three lines."""
+    # Rear bubble: outline only, so it reads as a second bubble behind.
+    canvas.rounded_rectangle(
+        [ox + 26, oy + 8, ox + 54, oy + 30], radius=6, outline=(255, 255, 255), width=3
+    )
+    # Front bubble: solid white with a little tail.
+    canvas.rounded_rectangle(
+        [ox + 6, oy + 24, ox + 38, oy + 50], radius=6, fill=(255, 255, 255)
+    )
+    canvas.polygon(
+        [(ox + 12, oy + 48), (ox + 12, oy + 56), (ox + 20, oy + 48)],
+        fill=(255, 255, 255),
+    )
+    # Three text strokes inside the front bubble, in the tile colour.
+    for i, y in enumerate((oy + 30, oy + 36, oy + 42)):
+        end = ox + 32 if i < 2 else ox + 26
+        canvas.line([ox + 12, y, end, y], fill=tile, width=2)
 
 
-def icon_medal(d, x, y, s):
-    # laurel medal: ribbon, ring, star
-    d.polygon([(x + 18, y + 6), (x + 30, y + 6), (x + 26, y + 26),
-               (x + 14, y + 26)], fill="white")
-    d.polygon([(x + 34, y + 6), (x + 46, y + 6), (x + 50, y + 26),
-               (x + 38, y + 26)], fill="white")
-    d.ellipse([x + 14, y + 24, x + 50, y + 58], outline="white", width=4)
-    d.polygon([(x + 32, y + 32), (x + 35, y + 39), (x + 42, y + 39),
-               (x + 37, y + 44), (x + 39, y + 51), (x + 32, y + 47),
-               (x + 25, y + 51), (x + 27, y + 44), (x + 22, y + 39),
-               (x + 29, y + 39)], fill="white")
+def paint_medal(canvas: ImageDraw.ImageDraw, ox: int, oy: int, tile: tuple) -> None:
+    """A prize medal: two ribbon straps over a disc with a star."""
+    canvas.polygon(
+        [(ox + 18, oy + 4), (ox + 26, oy + 4), (ox + 22, oy + 20), (ox + 14, oy + 20)],
+        fill=(255, 255, 255),
+    )
+    canvas.polygon(
+        [(ox + 34, oy + 4), (ox + 42, oy + 4), (ox + 46, oy + 20), (ox + 38, oy + 20)],
+        fill=(255, 255, 255),
+    )
+    canvas.ellipse([ox + 14, oy + 20, ox + 46, oy + 52], fill=(255, 255, 255))
+    # Five-pointed star, computed from the disc centre.
+    centre_x, centre_y = ox + 30, oy + 36
+    points = []
+    for step in range(10):
+        radius = 11 if step % 2 == 0 else 4.5
+        angle = -math.pi / 2 + step * math.pi / 5
+        points.append(
+            (
+                centre_x + radius * math.cos(angle),
+                centre_y + radius * math.sin(angle),
+            )
+        )
+    canvas.polygon(points, fill=tile)
 
 
-def icon_cross(d, x, y, s):
-    # white cross: hospital
-    d.rectangle([x + 27, y + 8, x + 37, y + 56], fill="white")
-    d.rectangle([x + 8, y + 27, x + 56, y + 37], fill="white")
+def paint_cross(canvas: ImageDraw.ImageDraw, ox: int, oy: int, tile: tuple) -> None:
+    """Hospital cross: a bold white plus sign."""
+    canvas.rectangle([ox + 24, oy + 6, ox + 36, oy + 54], fill=(255, 255, 255))
+    canvas.rectangle([ox + 6, oy + 24, ox + 54, oy + 36], fill=(255, 255, 255))
 
 
-def icon_rain(d, x, y, s):
-    # rain cloud: puffy cloud, three rain strokes
-    d.ellipse([x + 8, y + 14, x + 30, y + 34], fill="white")
-    d.ellipse([x + 22, y + 8, x + 46, y + 34], fill="white")
-    d.ellipse([x + 38, y + 16, x + 56, y + 34], fill="white")
-    d.rectangle([x + 8, y + 26, x + 56, y + 34], fill="white")
-    for rx in (16, 32, 48):
-        d.line([(x + rx, y + 42), (x + rx - 4, y + 54)], fill="white", width=4)
+def paint_rain(canvas: ImageDraw.ImageDraw, ox: int, oy: int, tile: tuple) -> None:
+    """A rain cloud: three merged puffs above three slanted drops."""
+    for cx, cy, r in ((ox + 18, oy + 22, 10), (ox + 30, oy + 16, 12), (ox + 42, oy + 22, 10)):
+        canvas.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(255, 255, 255))
+    canvas.rectangle([ox + 10, oy + 22, ox + 50, oy + 32], fill=(255, 255, 255))
+    # Drops slant down-left; each drop is anchored to the cloud, never to
+    # absolute page coordinates.
+    for i in range(3):
+        drop_x = ox + 18 + i * 11
+        canvas.line(
+            [(drop_x, oy + 40), (drop_x - 4, oy + 52)],
+            fill=(255, 255, 255),
+            width=3,
+        )
 
 
-def icon_thermo(d, x, y, s):
-    # thermometer: tube, bulb, tick marks
-    d.rounded_rectangle([x + 26, y + 6, x + 38, y + 44], radius=8,
-                        outline="white", width=4)
-    d.ellipse([x + 20, y + 38, x + 44, y + 58], fill="white")
-    d.line([(x + 32, y + 12), (x + 32, y + 40)], fill="white", width=5)
-    for ty in (16, 24, 32):
-        d.line([(x + 38, y + ty), (x + 46, y + ty)], fill="white", width=3)
+def paint_thermo(canvas: ImageDraw.ImageDraw, ox: int, oy: int, tile: tuple) -> None:
+    """A thermometer: stem and bulb in white, fill and ticks in tile colour."""
+    canvas.rounded_rectangle(
+        [ox + 24, oy + 6, ox + 36, oy + 38], radius=6, fill=(255, 255, 255)
+    )
+    canvas.ellipse([ox + 17, oy + 33, ox + 43, oy + 59], fill=(255, 255, 255))
+    # Inner fill: a column up the stem and a dot in the bulb.
+    canvas.rectangle([ox + 27, oy + 14, ox + 33, oy + 38], fill=tile)
+    canvas.ellipse([ox + 23, oy + 39, ox + 37, oy + 53], fill=tile)
+    # Three tick marks just right of the stem, in white so they read
+    # against the orange tile; spaced from the stem top.
+    for i in range(3):
+        tick_y = oy + 12 + i * 8
+        canvas.line(
+            [(ox + 38, tick_y), (ox + 45, tick_y)], fill=(255, 255, 255), width=2
+        )
 
 
-STORIES = [
-    dict(tag="ASIA", colour=(31, 58, 95), icon=icon_train,
-         head="Kim heads home after historic Beijing visit",
-         body="Kim ends the first North Korean state visit to China "
-              "in 44 years."),
-    dict(tag="MIDDLE EAST", colour=(15, 107, 92), icon=icon_talks,
-         head="Lebanon and Israel hold first civilian talks",
-         body="Civilian officials meet in Naqoura — first direct "
-              "contact in decades."),
-    dict(tag="EUROPE", colour=(176, 141, 0), icon=icon_medal,
-         head="Norway ousts Nobel Peace Prize chief",
-         body="Labour denies the chair a second term — a first in "
-              "the prize's 125 years."),
-    dict(tag="AMERICAS", colour=(179, 39, 30), icon=icon_cross,
-         head="Haiti's main hospital reopens after two years",
-         body="First patients in two years arrive as security forces "
-              "push gangs back."),
-    dict(tag="N. AMERICA", colour=(47, 93, 138), icon=icon_rain,
-         head="Storm floods Southern California",
-         body="El Niño storm dumps 10 inches of rain; two dead, "
-              "dozens rescued."),
-    dict(tag="CLIMATE", colour=(194, 94, 0), icon=icon_thermo,
-         head="November: first month ever past 2°C warming",
-         body="November averaged 2.05°C above pre-industrial levels, "
-              "says Copernicus."),
-]
-
-ALSO = ("EU boards shadow-fleet tanker off Oman  •  Oxford names "
-        "'slopaganda' Word of the Year  •  India–New Zealand Test "
-        "ends in a draw")
+GLYPH_PAINTERS = {
+    "train": paint_train,
+    "chat": paint_chat,
+    "medal": paint_medal,
+    "cross": paint_cross,
+    "rain": paint_rain,
+    "thermo": paint_thermo,
+}
 
 
-def main():
-    img = Image.new("RGB", (W, H), PAPER)
-    d = ImageDraw.Draw(img)
+# ---------------------------------------------------------------------------
+# Page sections
+# ---------------------------------------------------------------------------
 
-    # ---- masthead ------------------------------------------------------
-    cx = W // 2
-    f_kick = font(True, 21)
-    kick = "THE WORLD IN ONE PAGE"
-    d.text((cx - d.textlength(kick, font=f_kick) / 2, 28), kick,
-           font=f_kick, fill=MUTED)
-    f_date = font(True, 78)
-    date = "3 DECEMBER 2026"
-    d.text((cx - d.textlength(date, font=f_date) / 2, 54), date,
-           font=f_date, fill=INK)
-    f_sub = font(False, 26)
-    sub = "Thursday  ·  Six stories that defined the day"
-    d.text((cx - d.textlength(sub, font=f_sub) / 2, 148), sub,
-           font=f_sub, fill=MUTED)
-    d.line([(32, 192), (992, 192)], fill=RED, width=4)
-    d.line([(32, 201), (992, 201)], fill=INK, width=2)
+def paint_masthead(canvas: ImageDraw.ImageDraw) -> None:
+    """Kicker, big date, subline, then a red rule over a black rule."""
+    kicker_face = pick_typeface(24, heavy=True)
+    date_face = pick_typeface(76, heavy=True)
+    subline_face = pick_typeface(25)
 
-    # ---- story grid ----------------------------------------------------
-    cw, ch, gap = 309, 296, 16
-    top = 218
-    f_tag = font(True, 19)
-    f_head = font(True, 28)
-    f_body = font(False, 20)
-    for i, s in enumerate(STORIES):
-        x = 32 + (i % 3) * (cw + gap)
-        y = top + (i // 3) * (ch + gap)
-        d.rectangle([x, y, x + cw, y + ch], fill=CARD, outline=BORDER, width=2)
-        # icon tile
-        d.rectangle([x + 16, y + 16, x + 80, y + 80], fill=s["colour"])
-        s["icon"](d, x + 16, y + 16, 64)
-        # region tag, right of the icon
-        tag = s["tag"]
-        d.text((x + cw - 16 - d.textlength(tag, font=f_tag), y + 32), tag,
-               font=f_tag, fill=s["colour"])
-        # headline + body (guard: never silently cut a sentence short)
-        inner = cw - 32
-        hy = y + 96
-        head_lines = wrap(d, s["head"], f_head, inner)
-        body_lines = wrap(d, s["body"], f_body, inner)
-        assert len(head_lines) <= 3, f"headline too long: {s['head']}"
-        assert len(body_lines) <= 3, f"body too long: {s['body']}"
-        hy = draw_lines(d, head_lines, x + 16, hy, f_head, INK, 33)
-        draw_lines(d, body_lines, x + 16, hy + 10, f_body, (51, 48, 42), 25)
+    canvas.text(
+        (centred_x(canvas, MASTHEAD_KICKER, kicker_face), 30),
+        MASTHEAD_KICKER,
+        font=kicker_face,
+        fill=FADED_SHADE,
+    )
+    canvas.text(
+        (centred_x(canvas, MASTHEAD_DATE, date_face), 58),
+        MASTHEAD_DATE,
+        font=date_face,
+        fill=INK_SHADE,
+    )
+    canvas.text(
+        (centred_x(canvas, MASTHEAD_SUBLINE, subline_face), 152),
+        MASTHEAD_SUBLINE,
+        font=subline_face,
+        fill=FADED_SHADE,
+    )
+    canvas.line(
+        [FRAME, 194, SHEET_WIDTH - FRAME, 194], fill=RULE_RED, width=4
+    )
+    canvas.line(
+        [FRAME, 202, SHEET_WIDTH - FRAME, 202], fill=INK_SHADE, width=2
+    )
 
-    # ---- also strip ----------------------------------------------------
-    ay = 846
-    d.line([(32, ay), (992, ay)], fill=BORDER, width=2)
-    f_also = font(True, 20)
-    label = "ALSO IN THE NEWS"
-    d.text((32, ay + 14), label, font=f_also, fill=RED)
-    f_item = font(False, 20)
-    iy = ay + 44
-    for line in wrap(d, ALSO, f_item, 960):
-        d.text((32, iy), line, font=f_item, fill=(51, 48, 42))
-        iy += 27
 
-    # ---- footer --------------------------------------------------------
-    f_foot = font(False, 17)
-    foot = ("Compiled from wire and press reports in the 3 December 2026 "
-            "news cycle.")
-    fw = d.textlength(foot, font=f_foot)
-    d.text(((W - fw) / 2, 968), foot, font=f_foot, fill=MUTED)
+def paint_card(
+    canvas: ImageDraw.ImageDraw, story: dict, left: int, top: int
+) -> None:
+    """One story card: tile + region tag on top, headline, then summary."""
+    right = left + CARD_WIDTH
+    bottom = top + CARD_HEIGHT
+    canvas.rectangle(
+        [left, top, right, bottom], outline=CARD_LINE_SHADE, width=2
+    )
 
-    img.save("entry.png", optimize=True)
-    print("saved entry.png", img.size)
+    tile = story["tile"]
+    canvas.rectangle(
+        [left + CARD_PAD, top + CARD_PAD,
+         left + CARD_PAD + TILE_EDGE, top + CARD_PAD + TILE_EDGE],
+        fill=tile,
+    )
+    GLYPH_PAINTERS[story["glyph"]](
+        canvas, left + CARD_PAD, top + CARD_PAD, tile
+    )
+
+    tag_face = pick_typeface(20, heavy=True)
+    tag = story["region"]
+    tag_width = canvas.textlength(tag, font=tag_face)
+    canvas.text(
+        (right - CARD_PAD - tag_width, top + CARD_PAD + 18),
+        tag,
+        font=tag_face,
+        fill=tile,
+    )
+
+    text_width = CARD_WIDTH - 2 * CARD_PAD
+    headline_face = pick_typeface(HEADLINE_PT, heavy=True)
+    body_face = pick_typeface(BODY_PT)
+
+    headline_lines = fold_text(story["headline"], headline_face, text_width)
+    body_lines = fold_text(story["summary"], body_face, text_width)
+
+    # Guard against truncation: nothing may spill past three lines, and the
+    # whole text block must end above the card's bottom padding.
+    assert len(headline_lines) <= 3, f"headline too long: {story['headline']!r}"
+    assert len(body_lines) <= 3, f"summary too long: {story['summary']!r}"
+
+    cursor_y = top + CARD_PAD + TILE_EDGE + 14
+    for line in headline_lines:
+        canvas.text((left + CARD_PAD, cursor_y), line, font=headline_face, fill=INK_SHADE)
+        cursor_y += HEADLINE_LEADING
+    cursor_y += 8
+    for line in body_lines:
+        canvas.text((left + CARD_PAD, cursor_y), line, font=body_face, fill=INK_SHADE)
+        cursor_y += BODY_LEADING
+    assert cursor_y <= bottom - CARD_PAD, f"text overflows card: {story['region']}"
+
+
+def paint_also_strip(canvas: ImageDraw.ImageDraw) -> None:
+    """The 'also in the news' strip below the grid."""
+    strip_top = GRID_TOP + 2 * CARD_HEIGHT + GUTTER + 28
+    heading_face = pick_typeface(21, heavy=True)
+    strip_face = pick_typeface(19)
+    canvas.text(
+        (FRAME, strip_top), ALSO_HEADING, font=heading_face, fill=RULE_RED
+    )
+    joined = "  \u2022  ".join(ALSO_ITEMS)
+    strip_lines = fold_text(
+        joined, strip_face, SHEET_WIDTH - 2 * FRAME
+    )
+    assert len(strip_lines) <= 2, "also strip wraps past two lines"
+    cursor_y = strip_top + 30
+    for line in strip_lines:
+        canvas.text((FRAME, cursor_y), line, font=strip_face, fill=INK_SHADE)
+        cursor_y += 24
+
+
+def paint_colophon(canvas: ImageDraw.ImageDraw) -> None:
+    """Small centred credit line near the bottom of the sheet."""
+    face = pick_typeface(18)
+    canvas.text(
+        (centred_x(canvas, COLOPHON, face), SHEET_HEIGHT - 52),
+        COLOPHON,
+        font=face,
+        fill=FADED_SHADE,
+    )
+
+
+def build_sheet() -> Image.Image:
+    """Compose the whole front page and return it as a Pillow image."""
+    sheet = Image.new("RGB", (SHEET_WIDTH, SHEET_HEIGHT), PAPER_SHADE)
+    canvas = ImageDraw.Draw(sheet)
+    paint_masthead(canvas)
+    for index, story in enumerate(DAY_STORIES):
+        column = index % 3
+        row = index // 3
+        left = FRAME + column * (CARD_WIDTH + GUTTER)
+        top = GRID_TOP + row * ROW_STEP
+        paint_card(canvas, story, left, top)
+    paint_also_strip(canvas)
+    paint_colophon(canvas)
+    return sheet
+
+
+def main() -> None:
+    """Write entry.png next to this script and report its digest."""
+    sheet = build_sheet()
+    target = Path(__file__).resolve().parent / "entry.png"
+    sheet.save(target, format="PNG")
+    blob = target.read_bytes()
+    digest = hashlib.sha256(blob).hexdigest()
+    print(f"wrote {target} ({sheet.size[0]}x{sheet.size[1]}, {len(blob)} bytes)")
+    print(f"sha256: {digest}")
 
 
 if __name__ == "__main__":
